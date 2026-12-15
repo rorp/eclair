@@ -8,7 +8,11 @@
 
 ### Configuration changes
 
-<insert changes>
+- `eclair.db.sqlite.exclusive-lock` can be set to `false` to let other processes access `eclair.sqlite` while eclair is 
+running, for example to replicate it. Eclair then locks a separate file (`eclair.sqlite.lock`) to prevent multiple 
+instances from using the same database. It defaults to `true`, which is the existing behavior.
+- `eclair.db.sqlite.busy-timeout` configures how long eclair waits when another process has locked `eclair.sqlite`, 
+before shutting down. It defaults to 5 seconds and is only used when `eclair.db.sqlite.exclusive-lock` is `false`.
 
 ### API changes
 

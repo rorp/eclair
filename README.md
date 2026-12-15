@@ -235,6 +235,25 @@ Make sure your script is executable and uses an absolute path name for `eclair.s
 Note that depending on your filesystem, in your backup process we recommend first moving `eclair.sqlite.bak` to some temporary file
 before copying that file to your final backup location.
 
+By default, eclair prevents other processes from accessing `eclair.sqlite`. If you want to use an external tool that continuously
+replicates SQLite databases (such as [Litestream](https://litestream.io)), you must disable this exclusive lock:
+
+```conf
+eclair.db.sqlite.exclusive-lock = false
+```
+
+Eclair then locks a separate file named `eclair.sqlite.lock`, next to the database, to prevent multiple eclair instances from using the same
+database. Never delete this file, even if eclair refuses to start because it is locked: it means that another instance is running, and
+running two instances with the same database leads to loss of funds. The lock is automatically released when eclair stops or crashes. This
+lock doesn't prevent other applications from modifying the database: never modify eclair's data while eclair is running.
+
+Also note that eclair shuts down if another process keeps its database locked for longer than `eclair.db.sqlite.busy-timeout` (5 seconds by
+default), because it cannot safely keep running without storing its data. Eclair also cannot write if another process modified the database
+while eclair is executing a read request, until that request completes: increase this timeout if you regularly run very long requests.
+
+:warning: This kind of replication is usually asynchronous: the replica may be missing the latest channel updates. Using an outdated channel
+database may lead to loss of funds, so a replica should only be used as a last resort, and never while the original node is running.
+
 ## Docker
 
 A [Dockerfile](Dockerfile) x86_64 image is built on each commit on [docker hub](https://hub.docker.com/r/acinq/eclair) for running a dockerized eclair-node.

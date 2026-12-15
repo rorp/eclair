@@ -16,24 +16,42 @@
 
 package fr.acinq.eclair.db.sqlite
 
+import fr.acinq.eclair.db.FatalDbError
 import fr.acinq.eclair.db.jdbc.JdbcUtils
 import grizzled.slf4j.Logging
 
 import java.io.File
-import java.sql.{Connection, DriverManager}
+import java.nio.channels.FileChannel
+import java.nio.file.{Files, StandardOpenOption}
+import java.sql.{Connection, DriverManager, SQLException}
+import java.util.Properties
+import scala.concurrent.duration.FiniteDuration
 
 object SqliteUtils extends JdbcUtils with Logging {
 
-  def openSqliteFile(directory: File, filename: String, exclusiveLock: Boolean, journalMode: String, syncFlag: String): Connection = {
+  /**
+   * @param busyTimeout_opt must be set if other processes may write to the database, in which case we wait for them
+   *                        instead of failing.
+   * @param onBusyTimeout   what we do when that timeout is reached.
+   */
+  def openSqliteFile(directory: File, filename: String, exclusiveLock: Boolean, journalMode: String, syncFlag: String, busyTimeout_opt: Option[FiniteDuration] = None, onBusyTimeout: SQLException => Nothing = FatalDbError.stop): Connection = {
     var sqlite: Connection = null
     try {
-      sqlite = DriverManager.getConnection(s"jdbc:sqlite:${new File(directory, filename)}")
+      val properties = new Properties()
+      // By default, transactions only acquire the write lock on their first write. If they read first, sqlite doesn't wait
+      // for the lock and immediately fails if another process holds it: we avoid that by acquiring it from the start.
+      if (busyTimeout_opt.nonEmpty) properties.setProperty("transaction_mode", "IMMEDIATE")
+      sqlite = DriverManager.getConnection(s"jdbc:sqlite:${new File(directory, filename)}", properties)
       if (exclusiveLock) {
         obtainExclusiveLock(sqlite)
       }
+      busyTimeout_opt.foreach(timeout => setBusyTimeout(sqlite, timeout))
       setJournalMode(sqlite, journalMode)
       setSynchronousFlag(sqlite, syncFlag)
-      sqlite
+      busyTimeout_opt match {
+        case Some(timeout) => SqliteBusyRetry(sqlite, timeout, onBusyTimeout)
+        case None => sqlite
+      }
     } catch {
       case t: Throwable =>
         logger.error("could not create connection to sqlite databases: ", t)
@@ -60,6 +78,17 @@ object SqliteUtils extends JdbcUtils with Logging {
   }
 
   /**
+   * Set how long we wait when another connection has locked the database, before failing with SQLITE_BUSY. If this isn't
+   * called, we use the default value of the jdbc driver.
+   * See https://www.sqlite.org/pragma.html#pragma_busy_timeout
+   */
+  def setBusyTimeout(sqlite: Connection, timeout: FiniteDuration): Unit = {
+    using(sqlite.createStatement()) { statement =>
+      statement.execute(s"PRAGMA busy_timeout=${timeout.toMillis}")
+    }
+  }
+
+  /**
    * See https://www.sqlite.org/pragma.html#pragma_journal_mode
    */
   def setJournalMode(sqlite: Connection, mode: String): Unit = {
@@ -69,6 +98,27 @@ object SqliteUtils extends JdbcUtils with Logging {
       val currentMode = res.getString(1)
       assert(currentMode == mode, s"couldn't activate mode=$mode")
     }
+  }
+
+  /**
+   * Create a consistent copy of a database using a dedicated connection. Contrary to sqlite's online backup, this reads
+   * from a snapshot: it doesn't restart when other processes write to the database, and doesn't block our own writes.
+   * See https://www.sqlite.org/lang_vacuum.html#vacuuminto
+   */
+  def copyDatabase(jdbcUrl: String, destination: File): Unit = {
+    // the destination may exist if a previous copy was interrupted, in which case sqlite would refuse to overwrite it
+    Files.deleteIfExists(destination.toPath)
+    val sqlite = DriverManager.getConnection(jdbcUrl)
+    try {
+      using(sqlite.prepareStatement("VACUUM INTO ?")) { statement =>
+        statement.setString(1, destination.getAbsolutePath)
+        statement.execute()
+      }
+    } finally {
+      sqlite.close()
+    }
+    val channel = FileChannel.open(destination.toPath, StandardOpenOption.WRITE)
+    try channel.force(true) finally channel.close()
   }
 
   /**

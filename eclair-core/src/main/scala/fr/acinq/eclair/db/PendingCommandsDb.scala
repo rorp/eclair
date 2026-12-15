@@ -51,7 +51,12 @@ object PendingCommandsDb {
     // htlc settlement commands don't have replyTo
     register ! Register.Forward(null, channelId, cmd)
     // we store the command in a db (note that this happens *after* forwarding the command to the channel, so we don't add latency)
-    db.addSettlementCommand(channelId, cmd)
+    // If the channel is offline, it ignores the command we sent above and relies on the db to replay it once reconnected.
+    // If eclair stops before we've stored it, we will settle upstream based on the state of the downstream channel when
+    // restarting, unless the htlc was already removed from it. We log the command to allow recovering the preimage if so.
+    FatalDbError.logIfStopped(s"settlement command for channelId=$channelId cmd=$cmd") {
+      db.addSettlementCommand(channelId, cmd)
+    }
   }
 
   def ackSettlementCommand(db: PendingCommandsDb, channelId: ByteVector32, cmd: HtlcSettlementCommand): Unit = {

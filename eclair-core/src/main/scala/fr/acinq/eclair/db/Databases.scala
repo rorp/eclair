@@ -29,7 +29,7 @@ import grizzled.slf4j.Logging
 
 import java.io.File
 import java.nio.file._
-import java.sql.Connection
+import java.sql.{Connection, SQLException}
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import scala.concurrent.Future
@@ -68,16 +68,21 @@ object Databases extends Logging {
                                      payments: SqlitePaymentsDb,
                                      offers: SqliteOffersDb,
                                      pendingCommands: SqlitePendingCommandsDb,
+                                     lockFile_opt: Option[SqliteLockFile],
                                      private val backupConnection: Connection) extends Databases with FileBackup {
-    override def backup(backupFile: File): Unit = SqliteUtils.using(backupConnection.createStatement()) {
-      statement => {
-        statement.executeUpdate(s"backup to ${backupFile.getAbsolutePath}")
+    override def backup(backupFile: File): Unit = lockFile_opt match {
+      case None => SqliteUtils.using(backupConnection.createStatement()) {
+        statement => {
+          statement.executeUpdate(s"backup to ${backupFile.getAbsolutePath}")
+        }
       }
+      // Other processes may write to the database, which would restart an online backup while it blocks our connection.
+      case Some(_) => SqliteUtils.copyDatabase(backupConnection.getMetaData.getURL, backupFile)
     }
   }
 
   object SqliteDatabases {
-    def apply(auditJdbc: Connection, networkJdbc: Connection, eclairJdbc: Connection, jdbcUrlFile_opt: Option[File]): SqliteDatabases = {
+    def apply(auditJdbc: Connection, networkJdbc: Connection, eclairJdbc: Connection, jdbcUrlFile_opt: Option[File], lockFile_opt: Option[SqliteLockFile] = None): SqliteDatabases = {
       jdbcUrlFile_opt.foreach(checkIfDatabaseUrlIsUnchanged("sqlite", _))
       // We check whether the node operator needs to run an intermediate eclair version first.
       using(eclairJdbc.createStatement(), inTransaction = true) { statement => checkChannelsDbVersion(statement, SqliteChannelsDb.DB_NAME, isSqlite = true) }
@@ -90,6 +95,7 @@ object Databases extends Logging {
         payments = new SqlitePaymentsDb(eclairJdbc),
         offers = new SqliteOffersDb(eclairJdbc),
         pendingCommands = new SqlitePendingCommandsDb(eclairJdbc),
+        lockFile_opt = lockFile_opt,
         backupConnection = eclairJdbc
       )
     }
@@ -285,7 +291,7 @@ object Databases extends Logging {
       case None =>
         val jdbcUrlFile = new File(chaindir, "last_jdbcurl")
         dbConfig.getString("driver") match {
-          case "sqlite" => Databases.sqlite(chaindir, jdbcUrlFile_opt = Some(jdbcUrlFile))
+          case "sqlite" => Databases.sqlite(chaindir, jdbcUrlFile_opt = Some(jdbcUrlFile), exclusiveLock = dbConfig.getBoolean("sqlite.exclusive-lock"), busyTimeout = FiniteDuration(dbConfig.getDuration("sqlite.busy-timeout").toMillis, TimeUnit.MILLISECONDS))
           case "postgres" => Databases.postgres(dbConfig, instanceId, chaindir, jdbcUrlFile_opt = Some(jdbcUrlFile))
           case driver => throw new RuntimeException(s"unknown database driver `$driver`")
         }
@@ -294,15 +300,32 @@ object Databases extends Logging {
 
   /**
    * Given a parent folder it creates or loads all the databases from a JDBC connection
+   *
+   * @param exclusiveLock if true, no other process can access the main database file. If false, other processes can
+   *                      access it (e.g. to replicate it), and we instead use a separate lock file to ensure that there
+   *                      is only one eclair instance using the databases.
+   * @param busyTimeout   how long we wait when another process has locked the main database file. Unused if exclusiveLock
+   *                      is true, since other processes cannot lock the file in that case.
+   * @param onBusyTimeout what we do when that timeout is reached: by default we shut down eclair, see [[FatalDbError]].
+   *                      This doesn't apply to transactions, which are only used when starting: they simply fail.
    */
-  def sqlite(dbdir: File, jdbcUrlFile_opt: Option[File]): SqliteDatabases = {
+  def sqlite(dbdir: File, jdbcUrlFile_opt: Option[File], exclusiveLock: Boolean = true, busyTimeout: FiniteDuration = 5 seconds, onBusyTimeout: SQLException => Nothing = FatalDbError.stop): SqliteDatabases = {
     dbdir.mkdirs()
-    SqliteDatabases(
-      eclairJdbc = SqliteUtils.openSqliteFile(dbdir, "eclair.sqlite", exclusiveLock = true, journalMode = "wal", syncFlag = "full"), // there should only be one process writing to this file
-      networkJdbc = SqliteUtils.openSqliteFile(dbdir, "network.sqlite", exclusiveLock = false, journalMode = "wal", syncFlag = "normal"), // we don't need strong durability guarantees on the network db
-      auditJdbc = SqliteUtils.openSqliteFile(dbdir, "audit.sqlite", exclusiveLock = false, journalMode = "wal", syncFlag = "full"),
-      jdbcUrlFile_opt = jdbcUrlFile_opt
-    )
+    // This must be done before opening the databases.
+    val lockFile_opt = if (exclusiveLock) None else Some(SqliteLockFile.acquireFor(new File(dbdir, "eclair.sqlite")))
+    try {
+      SqliteDatabases(
+        eclairJdbc = SqliteUtils.openSqliteFile(dbdir, "eclair.sqlite", exclusiveLock = exclusiveLock, journalMode = "wal", syncFlag = "full", busyTimeout_opt = if (exclusiveLock) None else Some(busyTimeout), onBusyTimeout = onBusyTimeout), // there should only be one eclair instance writing to this file
+        networkJdbc = SqliteUtils.openSqliteFile(dbdir, "network.sqlite", exclusiveLock = false, journalMode = "wal", syncFlag = "normal"), // we don't need strong durability guarantees on the network db
+        auditJdbc = SqliteUtils.openSqliteFile(dbdir, "audit.sqlite", exclusiveLock = false, journalMode = "wal", syncFlag = "full"),
+        jdbcUrlFile_opt = jdbcUrlFile_opt,
+        lockFile_opt = lockFile_opt
+      )
+    } catch {
+      case t: Throwable =>
+        lockFile_opt.foreach(_.release())
+        throw t
+    }
   }
 
   def postgres(dbConfig: Config, instanceId: UUID, dbdir: File, jdbcUrlFile_opt: Option[File], lockExceptionHandler: LockFailureHandler = LockFailureHandler.logAndStop)(implicit system: ActorSystem): PostgresDatabases = {

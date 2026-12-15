@@ -26,7 +26,7 @@ import akka.event.LoggingAdapter
 import fr.acinq.bitcoin.scalacompat.ByteVector32
 import fr.acinq.bitcoin.scalacompat.Crypto.PublicKey
 import fr.acinq.eclair.channel._
-import fr.acinq.eclair.db.PendingCommandsDb
+import fr.acinq.eclair.db.{FatalDbError, PendingCommandsDb}
 import fr.acinq.eclair.payment._
 import fr.acinq.eclair.payment.receive.MultiPartHandler
 import fr.acinq.eclair.reputation.{Reputation, ReputationRecorder}
@@ -106,7 +106,11 @@ class Relayer(nodeParams: NodeParams, router: ActorRef, register: ActorRef, paym
 
     case r: RES_ADD_SETTLED[_, HtlcResult] =>
       r.result match {
-        case fulfill: HtlcResult.Fulfill if r.htlc.fundingFee_opt.nonEmpty => nodeParams.db.liquidity.addOnTheFlyFundingPreimage(fulfill.paymentPreimage)
+        case fulfill: HtlcResult.Fulfill if r.htlc.fundingFee_opt.nonEmpty =>
+          // If eclair stops before we've stored the preimage, we need to be able to recover it to be paid upstream.
+          FatalDbError.logIfStopped(s"on-the-fly funding preimage=${fulfill.paymentPreimage} for payment_hash=${r.htlc.paymentHash} (downstream channelId=${r.htlc.channelId} htlcId=${r.htlc.id}, origin=${r.origin})") {
+            nodeParams.db.liquidity.addOnTheFlyFundingPreimage(fulfill.paymentPreimage)
+          }
         case _ => ()
       }
       r.origin match {

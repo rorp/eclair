@@ -34,7 +34,7 @@ import fr.acinq.eclair.channel._
 import fr.acinq.eclair.channel.fsm.Channel
 import fr.acinq.eclair.crypto.Sphinx
 import fr.acinq.eclair.crypto.keymanager.ChannelKeys
-import fr.acinq.eclair.db.PendingCommandsDb
+import fr.acinq.eclair.db.{FatalDbError, PendingCommandsDb}
 import fr.acinq.eclair.io.MessageRelay.Status
 import fr.acinq.eclair.io.Monitoring.{Metrics, Tags}
 import fr.acinq.eclair.io.OpenChannelInterceptor.{OpenChannelInitiator, OpenChannelNonInitiator}
@@ -760,6 +760,8 @@ class Peer(val nodeParams: NodeParams,
       }
 
     case Event(e: LiquidityPurchaseSigned, d: ConnectedData) =>
+      // We only receive this event once and the funding transaction may already be signed: if eclair stops before the
+      // purchase is (fully) recorded, we need to be able to recover it.
       // If that liquidity purchase was partially paid with fee credit, we will deduce it from what our peer owes us
       // and remove the corresponding amount from our peer's credit.
       // Note that since we only allow a single channel per user when on-the-fly funding is used, and it's not possible
@@ -768,7 +770,9 @@ class Peer(val nodeParams: NodeParams,
       val feeCreditUsed = e.purchase match {
         case _: LiquidityAds.Purchase.Standard => 0 msat
         case p: LiquidityAds.Purchase.WithFeeCredit =>
-          feeCredit = Some(nodeParams.db.liquidity.removeFeeCredit(remoteNodeId, p.feeCreditUsed))
+          feeCredit = Some(FatalDbError.logIfStopped(s"fee credit removal for remoteNodeId=$remoteNodeId amount=${p.feeCreditUsed} purchase=$e") {
+            nodeParams.db.liquidity.removeFeeCredit(remoteNodeId, p.feeCreditUsed)
+          })
           self ! OutgoingMessage(CurrentFeeCredit(nodeParams.chainHash, feeCredit.getOrElse(0 msat)), d.peerConnection)
           p.feeCreditUsed
       }
@@ -803,7 +807,9 @@ class Peer(val nodeParams: NodeParams,
               log.info("liquidity purchase signed for payment_hash={}, waiting to relay HTLCs (txId={}, fundingTxIndex={}, fees={})", payment.paymentHash, e.txId, e.fundingTxIndex, paymentFees)
               val payment1 = payment.copy(status = OnTheFlyFunding.Status.Funded(e.channelId, e.txId, e.fundingTxIndex, paymentFees))
               Metrics.OnTheFlyFunding.withTag(Tags.OnTheFlyFundingState, Tags.OnTheFlyFundingStates.Funded).increment()
-              nodeParams.db.liquidity.addPendingOnTheFlyFunding(remoteNodeId, payment1)
+              FatalDbError.logIfStopped(s"pending on-the-fly funding for remoteNodeId=$remoteNodeId payment_hash=${payment.paymentHash} pending=$payment1 purchase=$e") {
+                nodeParams.db.liquidity.addPendingOnTheFlyFunding(remoteNodeId, payment1)
+              }
               pendingOnTheFlyFunding += payment.paymentHash -> payment1
             case _: OnTheFlyFunding.Status.AddedToFeeCredit =>
               log.warning("liquidity purchase was signed for payment_hash={} that was also added to fee credit: our peer may be malicious", payment.paymentHash)
@@ -815,7 +821,9 @@ class Peer(val nodeParams: NodeParams,
               // They cannot have used that additional fee credit yet because we only allow a single channel per user
               // when on-the-fly funding is used, and it's not possible to request a splice while one is already in
               // progress.
-              feeCredit = Some(nodeParams.db.liquidity.removeFeeCredit(remoteNodeId, payment.amountOut))
+              feeCredit = Some(FatalDbError.logIfStopped(s"fee credit removal for remoteNodeId=$remoteNodeId amount=${payment.amountOut} payment_hash=${payment.paymentHash} purchase=$e") {
+                nodeParams.db.liquidity.removeFeeCredit(remoteNodeId, payment.amountOut)
+              })
               feesAccountedFor = true
             case status: OnTheFlyFunding.Status.Funded =>
               log.warning("liquidity purchase was already signed for payment_hash={} (previousTxId={}, currentTxId={})", payment.paymentHash, status.txId, e.txId)

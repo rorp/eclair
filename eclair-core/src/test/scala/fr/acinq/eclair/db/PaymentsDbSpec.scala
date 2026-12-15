@@ -24,18 +24,24 @@ import fr.acinq.eclair.crypto.Sphinx.RouteBlinding
 import fr.acinq.eclair.db.PaymentsDb._
 import fr.acinq.eclair.db.jdbc.JdbcUtils.{setVersion, using}
 import fr.acinq.eclair.db.pg.PgPaymentsDb
-import fr.acinq.eclair.db.sqlite.SqlitePaymentsDb
+import fr.acinq.eclair.db.sqlite.{SqliteBusyRetry, SqlitePaymentsDb, SqliteUtils}
 import fr.acinq.eclair.payment._
 import fr.acinq.eclair.router.Router.{ChannelHop, HopRelayParams, NodeHop}
 import fr.acinq.eclair.wire.protocol.OfferTypes._
 import fr.acinq.eclair.wire.protocol.{ChannelUpdate, UnknownNextPeer}
-import fr.acinq.eclair.{CltvExpiryDelta, Features, MilliSatoshi, MilliSatoshiLong, Paginated, ShortChannelId, TimestampMilli, TimestampMilliLong, TimestampSecond, TimestampSecondLong, randomBytes, randomBytes32, randomBytes64, randomKey}
+import fr.acinq.eclair.{CltvExpiryDelta, Features, MilliSatoshi, MilliSatoshiLong, Paginated, ShortChannelId, TestUtils, TimestampMilli, TimestampMilliLong, TimestampSecond, TimestampSecondLong, randomBytes, randomBytes32, randomBytes64, randomKey}
 import org.scalatest.funsuite.AnyFunSuite
 import scodec.bits.ByteVector
 
+import java.io.File
+import java.lang.reflect.{InvocationHandler, InvocationTargetException, Proxy}
+import java.sql.{Connection, DriverManager, PreparedStatement}
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
+import scala.concurrent.{Await, Future, blocking}
 
 class PaymentsDbSpec extends AnyFunSuite {
 
@@ -788,6 +794,100 @@ class PaymentsDbSpec extends AnyFunSuite {
       // can't update again once it's in a final state
       assertThrows[IllegalArgumentException](db.updateOutgoingPayment(PaymentFailed(s1.id, s1.paymentHash, Nil, startedAt = 200 unixms, settledAt = 400 unixms)))
     }
+  }
+
+  private def createOutgoingPayments(count: Int): Seq[OutgoingPayment] = {
+    val parentId = UUID.randomUUID()
+    (1 to count).map(i => OutgoingPayment(UUID.randomUUID(), parentId, None, paymentHash1, PaymentType.Standard, i.msat, 600 msat, dave, TimestampMilli(i), None, None, OutgoingPaymentStatus.Pending))
+  }
+
+  private def createPaymentSent(payments: Seq[OutgoingPayment]): PaymentSent = {
+    val parts = payments.map(p => PaymentSent.PaymentPart(p.id, PaymentEvent.OutgoingPayment(randomBytes32(), randomKey().publicKey, p.amount, settledAt = p.createdAt + 1000.millis), p.amount * 2, None, startedAt = p.createdAt))
+    PaymentSent(payments.head.parentId, preimage1, 600 msat, dave, parts, None, None, startedAt = 1 unixms)
+  }
+
+  private def succeeded(p: OutgoingPayment): OutgoingPayment = p.copy(status = OutgoingPaymentStatus.Succeeded(preimage1, p.amount * 2, Nil, p.createdAt + 1000.millis))
+
+  test("mark multi-part payment as sent when some parts are already settled (sqlite)") {
+    val dbs = TestSqliteDatabases()
+    val db = dbs.payments
+    val payments = createOutgoingPayments(3)
+    payments.foreach(db.addOutgoingPayment)
+    db.updateOutgoingPayment(PaymentFailed(payments(1).id, paymentHash1, Nil, 2 unixms, 10 unixms))
+    // we report the inconsistency, but we still update the other parts, including those that come afterwards
+    assertThrows[IllegalArgumentException](db.updateOutgoingPayment(createPaymentSent(payments)))
+    assert(db.listOutgoingPayments(payments.head.parentId) == Seq(
+      succeeded(payments(0)),
+      payments(1).copy(status = OutgoingPaymentStatus.Failed(Nil, 10 unixms)),
+      succeeded(payments(2))
+    ))
+    dbs.close()
+  }
+
+  /** Run some code before each update that uses a prepared statement (but not when retrying), with the number of previous updates. */
+  private def beforeUpdates(connection: Connection)(f: Int => Unit): Connection = {
+    val updateCount = new AtomicInteger(0)
+    val started = new AtomicInteger(0)
+
+    def proxy[T](clazz: Class[T], target: T)(handler: (String, () => AnyRef) => AnyRef): T = {
+      val invocationHandler: InvocationHandler = (_, method, args) => handler(method.getName, () => {
+        try method.invoke(target, args: _*) catch {
+          case e: InvocationTargetException => throw e.getCause
+        }
+      })
+      clazz.cast(Proxy.newProxyInstance(getClass.getClassLoader, Array[Class[_]](clazz), invocationHandler))
+    }
+
+    proxy(classOf[Connection], connection) { (_, call) =>
+      call() match {
+        case statement: PreparedStatement => proxy(classOf[PreparedStatement], statement) { (method, call) =>
+          if (method == "executeUpdate") {
+            if (started.compareAndSet(updateCount.get(), updateCount.get() + 1)) f(updateCount.get())
+            val result = call()
+            updateCount.incrementAndGet()
+            result
+          } else {
+            call()
+          }
+        }
+        case other => other
+      }
+    }
+  }
+
+  test("mark multi-part payment as sent while another process locks the database (sqlite)") {
+    val datadir = new File(TestUtils.BUILD_DIRECTORY, s"payments_test_${UUID.randomUUID()}")
+    datadir.mkdirs()
+    val sqlite = SqliteUtils.openSqliteFile(datadir, "eclair.sqlite", exclusiveLock = false, journalMode = "wal", syncFlag = "full")
+    val payments = createOutgoingPayments(10)
+    val initialDb = new SqlitePaymentsDb(sqlite)
+    payments.foreach(initialDb.addOutgoingPayment)
+    // Another process locks the database between updates of the parts of our payment, and releases it after a while.
+    val other = DriverManager.getConnection(s"jdbc:sqlite:${new File(datadir, "eclair.sqlite")}")
+    val lock = other.createStatement()
+    var unlocks = Seq.empty[Future[Unit]]
+    val db = new SqlitePaymentsDb(SqliteBusyRetry(beforeUpdates(sqlite) { i =>
+      if (i == 3 || i == 7) {
+        lock.execute("BEGIN IMMEDIATE")
+        unlocks = unlocks :+ Future(blocking {
+          Thread.sleep(100)
+          lock.execute("COMMIT")
+        })
+      }
+    }, 10 seconds, e => throw e))
+    // We have an ongoing read on the same connection: sqlite thus immediately fails when the database is locked.
+    val read = sqlite.createStatement()
+    assert(read.executeQuery("SELECT * FROM sent_payments").next())
+    try {
+      db.updateOutgoingPayment(createPaymentSent(payments))
+      assert(unlocks.size == 2) // the database was locked during our updates
+    } finally {
+      unlocks.foreach(unlock => Await.result(unlock, 30 seconds))
+      read.close()
+      other.close()
+    }
+    assert(db.listOutgoingPayments(payments.head.parentId) == payments.map(succeeded))
+    sqlite.close()
   }
 
 }
